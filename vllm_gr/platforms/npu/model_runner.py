@@ -81,6 +81,7 @@ class AscendModelRunner:
         self.requests: dict[str, RequestState] = {}
         self._causal_mask: torch.Tensor | None = None
         self.beam_execution: AscendBeamExecution | None = None
+        self._beam_handoff_slot: AscendBeamExecution | None = None
         self.candidate_workspace: CandidateWorkspace | None = None
         self.beam_workspace: BeamAdvanceWorkspace | None = None
         self.constraint_backend: ConstraintBackend | VersionedConstraintTable | None = None
@@ -191,7 +192,7 @@ class AscendModelRunner:
             beam_capacity,
             prepare_constraint_backend,
         )
-        from .gr_platform import resolve_options
+        from .gr_platform import resolve_options, supports_beam_prefill_handoff
 
         gr = GRConfig.from_vllm_config(self.vllm_config)
         assert gr.beam_max_width is not None
@@ -231,6 +232,8 @@ class AscendModelRunner:
                 revision=model.tokenizer_revision,
             )
         self.beam_execution = AscendBeamExecution(self, gr, options, versioned_table, tokenizer)
+        if supports_beam_prefill_handoff(self.vllm_config, gr):
+            self._beam_handoff_slot = AscendBeamExecution(self, gr, options)
         candidate_vocab = None
         if versioned_table is None:
             sid_vocab = self.beam_execution.sid_vocab
@@ -310,6 +313,8 @@ class AscendModelRunner:
             raise RuntimeError("Model weights are invalid; a complete model load is required")
         if self.beam_execution is not None:
             self.beam_execution.assert_drained()
+        if self._beam_handoff_slot is not None:
+            self._beam_handoff_slot.assert_drained()
         self._weights_valid = False
         graphs = self.graph_manager
         signature = None
@@ -389,6 +394,20 @@ class AscendModelRunner:
 
     def execute_gr_stage(self, scheduler_output, *_args, **_kwargs):
         assert self.beam_execution is not None
+        if self._beam_handoff_slot is not None and self.beam_execution.terminal_pending:
+            from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR, GRStageKind
+
+            (metadata,) = getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR).values()
+            if (
+                metadata.kind is GRStageKind.PREFILL
+                and metadata.owner_generation != self.beam_execution.owner_generation
+            ):
+                self._beam_handoff_slot.assert_drained()
+                self.beam_execution, self._beam_handoff_slot = (
+                    self._beam_handoff_slot,
+                    self.beam_execution,
+                )
+                return self.beam_execution.execute(scheduler_output, early_prefill=True)
         return self.beam_execution.execute(scheduler_output)
 
     def retire_gr_stage(self, frame):
@@ -625,6 +644,7 @@ class AscendModelRunner:
         output_request_ids: tuple[str, ...] | None = None,
         prepare_prefix_table=None,
         user_kv_prefill: tuple[int, int] | None = None,
+        prepare_handoff_inputs=None,
     ) -> EagerStepOutput:
         """Execute the full native logical frame and return one logits row/request.
 
@@ -670,7 +690,14 @@ class AscendModelRunner:
         if not batch.req_ids:
             self.requests = states
             return EagerStepOutput((), None)
-        tokens, positions, indices, slots, block_table = self._upload_batch(batch, logits_indices)
+        handoff_inputs = (
+            prepare_handoff_inputs(batch, logits_indices)
+            if prepare_handoff_inputs is not None
+            else None
+        )
+        if handoff_inputs is None:
+            handoff_inputs = self._upload_batch(batch, logits_indices)
+        tokens, positions, indices, slots, block_table = handoff_inputs
         if prepare_prefix_table is not None:
             # The native Prefill table maps the same complete prompt pages
             # that the following Beam Decode consumes.
@@ -880,3 +907,6 @@ class AscendModelRunner:
                 cleanup.callback(close_gr_attention, self)
                 cleanup.callback(setattr, self, "beam_execution", None)
                 cleanup.callback(self.beam_execution.close)
+            if self._beam_handoff_slot is not None:
+                cleanup.callback(setattr, self, "_beam_handoff_slot", None)
+                cleanup.callback(self._beam_handoff_slot.close)
