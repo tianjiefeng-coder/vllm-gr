@@ -209,6 +209,47 @@ def test_candidate_workspace_reuses_bounded_storage_across_beam_shapes() -> None
 
 @pytest.mark.npu_test  # type: ignore[misc]
 @pytest.mark.l2  # type: ignore[misc]
+def test_compact_candidate_workspace_preserves_exact_selection() -> None:
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("NPU required")
+    from vllm_gr.platforms.npu.ops.candidate_topk import CandidateWorkspace
+
+    device = torch.device("npu")
+    workspace = CandidateWorkspace(128, 4353, 128, device, compact_topk=True, prefill_rows=1)
+    reference = CandidateWorkspace(128, 4353, 128, device)
+    assert workspace.local_indices.numel() == 128 * 2 * 128
+    assert workspace.memory_bytes < reference.memory_bytes
+
+    # BF16 Decode exercises the packed key and the partial vocabulary tile.
+    # The FP32 case exceeds the compact workspace's four full-sort rows and
+    # checks that sliced per-row temperatures and outputs keep their order.
+    for rows, dtype, top_k in (
+        (1, torch.bfloat16, 128),
+        (128, torch.bfloat16, 128),
+        (17, torch.bfloat16, 33),
+        (7, torch.float32, 128),
+    ):
+        logits = (
+            torch.randn((rows, 4353), generator=torch.Generator().manual_seed(23))
+            .to(dtype)
+            .to(device)
+        )
+        logits[0, 3970:4230] = 8
+        logits[0, -100:] = 8
+        if rows > 1:
+            logits[1] = float("nan")
+            logits[1, :31] = 8
+        temperatures = torch.linspace(0, 1.5, rows, dtype=torch.float32, device=device)
+        expected = select_unconstrained_candidates(logits, temperatures, top_k, workspace=reference)
+        actual = select_unconstrained_candidates(logits, temperatures, top_k, workspace=workspace)
+        torch.testing.assert_close(actual.token_ids, expected.token_ids, atol=0, rtol=0)
+        torch.testing.assert_close(actual.valid_mask, expected.valid_mask, atol=0, rtol=0)
+        torch.testing.assert_close(actual.logprobs, expected.logprobs, atol=0, rtol=0)
+
+
+@pytest.mark.npu_test  # type: ignore[misc]
+@pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
     ("steps", "active", "expected_rows"),
     [(1, 8, 8), (1, 2, 2), (2, 8, 24), (3, 8, 24), (3, 2, 8)],
