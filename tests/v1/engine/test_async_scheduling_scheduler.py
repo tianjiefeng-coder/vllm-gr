@@ -58,7 +58,7 @@ pytestmark = pytest.mark.cpu_test
 
 @pytest.fixture
 def scheduler(tmp_path, request):
-    return _make_scheduler(tmp_path, prefix_caching=getattr(request, "param", False))
+    return _make_scheduler(tmp_path, **getattr(request, "param", {}))
 
 
 def _scheduler_config() -> SchedulerConfig:
@@ -73,7 +73,12 @@ def _scheduler_config() -> SchedulerConfig:
 
 
 def _scheduler_inputs(
-    tmp_path: Path, *, beam: bool = True, prefix_caching: bool = False, scheduler_config: Any = None
+    tmp_path: Path,
+    *,
+    beam: bool = True,
+    prefix_caching: bool = False,
+    prefill_handoff: bool = False,
+    scheduler_config: Any = None,
 ) -> tuple[Any, Any, Any]:
     (tmp_path / "config.json").write_text(
         json.dumps(
@@ -110,6 +115,7 @@ def _scheduler_inputs(
     # Match the small host-only block table and request hasher below.
     config.cache_config.block_size = 16
     publish_test_limits(config, "cuda")
+    config.additional_config["vllm_gr_limits"]["supports_prefill_handoff"] = prefill_handoff
     kv = KVCacheConfig(
         num_blocks=8,
         kv_cache_tensors=[],
@@ -671,9 +677,9 @@ def test_fifo_owner_handoffs_on_terminal_receipt_without_retirement(scheduler):
 
 
 @pytest.mark.l3
+@pytest.mark.parametrize("scheduler", [{"prefill_handoff": True}], indirect=True)
 @pytest.mark.parametrize("cancel", [None, "A", "B"])
 def test_prefill_handoff_preserves_native_kv_leases_and_cancellation(scheduler, cancel):
-    scheduler._gr_prefill_handoff_supported = True
     manager = scheduler.kv_cache_manager
     free = manager.block_pool.get_num_free_blocks()
     a = add(scheduler, "A", prompt=17, n=2)
@@ -713,9 +719,11 @@ def test_prefill_handoff_preserves_native_kv_leases_and_cancellation(scheduler, 
 
 
 @pytest.mark.l3
-@pytest.mark.parametrize("scheduler", [True], indirect=True)
+@pytest.mark.parametrize(
+    "scheduler", [{"prefix_caching": True, "prefill_handoff": True}], indirect=True
+)
 def test_prefill_handoff_leaves_prefix_hits_on_serial_path(scheduler):
-    scheduler._gr_prefill_handoff_supported = True
+    assert scheduler._gr_prefill_handoff_supported
     add(scheduler, "A", prompt=33, n=2)
     add(scheduler, "B", prompt=33, n=2)
     prefill = scheduler.schedule()
@@ -731,8 +739,9 @@ def test_prefill_handoff_leaves_prefix_hits_on_serial_path(scheduler):
 
 
 @pytest.mark.l3
+@pytest.mark.parametrize("scheduler", [{"prefill_handoff": True}], indirect=True)
 def test_prefill_handoff_leaves_successor_waiting_during_kv_pressure(scheduler):
-    scheduler._gr_prefill_handoff_supported = True
+    assert scheduler._gr_prefill_handoff_supported
     add(scheduler, "A", prompt=49, n=2)
     add(scheduler, "B", prompt=49, n=2)
     prefill = scheduler.schedule()
@@ -943,7 +952,7 @@ def test_async_output_failure_reaches_native_multiproc_failure_channel(monkeypat
     assert responses[1:] == [(0, WorkerProc.ResponseStatus.SUCCESS, "next output")]
 
 
-@pytest.mark.parametrize("scheduler", [True], indirect=True)
+@pytest.mark.parametrize("scheduler", [{"prefix_caching": True}], indirect=True)
 def test_prefix_cache_hit_reuses_only_full_prompt_blocks(scheduler):
     add(scheduler, "A", prompt=33, n=1)
     while True:

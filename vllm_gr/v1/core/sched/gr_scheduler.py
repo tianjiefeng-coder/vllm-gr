@@ -13,6 +13,7 @@ from vllm.v1.request import RequestStatus
 
 from vllm_gr.config import GRConfig
 from vllm_gr.config.execution import validate_gr_execution_config
+from vllm_gr.v1.beam.admission import published_beam_limits
 from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest, GRAdmissionError
 from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
 from vllm_gr.v1.core.sched import beam_async_scheduler as gr_sessions
@@ -311,14 +312,8 @@ class GRSchedulerMixin(_SchedulerBase):
         self._gr_progress = 0
         self._gr_trie_count: int | None = None
         self._gr_handoff_predecessor: str | None = None
-        self._gr_prefill_handoff_supported = False
-        parallel = getattr(config, "parallel_config", None)
-        if getattr(parallel, "worker_cls", None) == "vllm_gr.platforms.npu.worker.AscendWorker":
-            from vllm_gr.platforms.npu.gr_platform import supports_beam_prefill_handoff
-
-            self._gr_prefill_handoff_supported = supports_beam_prefill_handoff(
-                config, GRConfig.from_vllm_config(config)
-            )
+        limits = published_beam_limits(config)
+        self._gr_prefill_handoff_supported = limits is not None and limits.supports_prefill_handoff
 
     def is_gr_session_retired(self, session_id: str) -> bool:
         return session_id not in self._gr_v1_sessions

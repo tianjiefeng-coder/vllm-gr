@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -176,18 +177,23 @@ def test_native_gr_worker_platform_uses_upstream_attention_seam(
 
 def test_prefill_handoff_automatically_selects_single_rank_uniproc(native: SimpleNamespace) -> None:
     from vllm_gr.config import GRConfig
-    from vllm_gr.platforms.npu.gr_platform import supports_beam_prefill_handoff
 
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(distributed_executor_backend="uni", world_size=1)
+        additional_config={},
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(num_key_value_heads=1, head_dim=128)
+        ),
+        parallel_config=SimpleNamespace(distributed_executor_backend="uni", world_size=1),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
     )
-    gr = GRConfig(beam_max_width=4)
-    assert supports_beam_prefill_handoff(config, gr)
+    GRConfig(beam_max_width=4).write_to_vllm_config(config)
+    platform = native.AscendGRPlatform()
+    assert platform.get_beam_limits(config).supports_prefill_handoff
     config.parallel_config.world_size = 2
-    assert not supports_beam_prefill_handoff(config, gr)
+    assert not platform.get_beam_limits(config).supports_prefill_handoff
     config.parallel_config.world_size = 1
     config.parallel_config.distributed_executor_backend = "mp"
-    assert not supports_beam_prefill_handoff(config, gr)
+    assert not platform.get_beam_limits(config).supports_prefill_handoff
 
 
 def test_prefill_handoff_packet_uses_current_inputs_and_session_metadata(
@@ -228,8 +234,12 @@ def test_prefill_handoff_packet_uses_current_inputs_and_session_metadata(
 
 
 @pytest.mark.parametrize("reverse_prefill", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize("publish_handoff", [False, True])  # type: ignore[misc]
 def test_platform_limits_and_eager_stage_receipts(
-    native: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, reverse_prefill: bool
+    native: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    reverse_prefill: bool,
+    publish_handoff: bool,
 ) -> None:
     v = native
     from vllm_gr.config import GRConfig
@@ -243,6 +253,7 @@ def test_platform_limits_and_eager_stage_receipts(
             max_model_len=512,
             get_vocab_size=lambda: 8,
         ),
+        parallel_config=SimpleNamespace(distributed_executor_backend="uni", world_size=1),
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=32),
     )
     GRConfig(
@@ -255,6 +266,11 @@ def test_platform_limits_and_eager_stage_receipts(
     platform.check_and_update_gr_config(config)
     limits = platform.get_beam_limits(config)
     assert limits.runner_generation == "v2" and limits.max_decode_rows == 32
+    assert limits.supports_prefill_handoff
+    snapshot = asdict(limits)
+    if not publish_handoff:
+        del snapshot["supports_prefill_handoff"]
+    config.additional_config["vllm_gr_limits"] = snapshot
     assert platform.get_gr_worker_cls() == "vllm_gr.platforms.npu.worker.AscendWorker"
     assert platform.default_use_v2_model_runner is True
     assert platform.beam_attention_backend_cls == (
@@ -304,6 +320,7 @@ def test_platform_limits_and_eager_stage_receipts(
     runner.model = torch.nn.Identity()
     monkeypatch.setattr("vllm_gr.v1.worker.runner.initialize_gr_attention", lambda _: None)
     runner._initialize_gr()
+    assert (runner._beam_handoff_slot is not None) is publish_handoff
     assert runner.graph_manager is None
     assert runner.graph_reserved_bytes() == 0
     assert not runner.capture_startup_graphs()

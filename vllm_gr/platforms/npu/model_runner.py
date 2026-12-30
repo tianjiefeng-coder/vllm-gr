@@ -184,6 +184,7 @@ class AscendModelRunner:
         from vllm_gr.config import GRConfig
         from vllm_gr.config.models import runtime_constraint_table
         from vllm_gr.constraints.loader import load_constraint_backend
+        from vllm_gr.v1.beam.admission import published_beam_limits
         from vllm_gr.v1.worker.hot_update import versioned_constraint_table
         from vllm_gr.v1.worker.runner import initialize_gr_attention
 
@@ -192,7 +193,7 @@ class AscendModelRunner:
             beam_capacity,
             prepare_constraint_backend,
         )
-        from .gr_platform import resolve_options, supports_beam_prefill_handoff
+        from .gr_platform import resolve_options
 
         gr = GRConfig.from_vllm_config(self.vllm_config)
         assert gr.beam_max_width is not None
@@ -232,7 +233,8 @@ class AscendModelRunner:
                 revision=model.tokenizer_revision,
             )
         self.beam_execution = AscendBeamExecution(self, gr, options, versioned_table, tokenizer)
-        if supports_beam_prefill_handoff(self.vllm_config, gr):
+        limits = published_beam_limits(self.vllm_config)
+        if limits is not None and limits.supports_prefill_handoff:
             self._beam_handoff_slot = AscendBeamExecution(self, gr, options)
         candidate_vocab = None
         if versioned_table is None:
