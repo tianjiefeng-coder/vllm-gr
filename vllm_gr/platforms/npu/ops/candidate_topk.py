@@ -30,10 +30,12 @@ def _mask_raw(
         tile = task % TILES
         col = tile * BLOCK + cols
         val = tl.load(
-            logits + row * STRIDE_R + col * STRIDE_V, mask=col < VOCAB, other=-float("inf")
+            logits + row.to(tl.int64) * STRIDE_R + col * STRIDE_V,
+            mask=col < VOCAB,
+            other=-float("inf"),
         ).to(tl.float32)
         val = tl.where((val == val) & (tl.abs(val) < float("inf")), val, -float("inf"))
-        tl.store(scores + task * BLOCK + cols, val)
+        tl.store(scores + task.to(tl.int64) * BLOCK + cols, val)
 
 
 @triton.jit
@@ -66,7 +68,7 @@ def _pack_bf16_keys(
         # Positive normal FP32 bit patterns preserve the ordering of all key
         # bits, including the reversed local ID used to break score ties.
         packed = (key + 0x3F800000).to(tl.float32, bitcast=True)
-        tl.store(keys + task * BLOCK + slots, packed)
+        tl.store(keys + task.to(tl.int64) * BLOCK + slots, packed)
 
 
 @triton.jit
@@ -182,8 +184,11 @@ def _finalize(
     local_rank = pos % KEEP
     # Avoid a separate compact-ID copy/offset tensor. The merge index points
     # directly into the retained prefix of the corresponding local tile.
+    index_row = row
+    if ROWS * TILES * INDEX_STRIDE > 2**31:
+        index_row = row.to(tl.int64)
     ids = tl.load(
-        local_indices + (row * TILES + tile) * INDEX_STRIDE + local_rank,
+        local_indices + index_row * (TILES * INDEX_STRIDE) + tile * INDEX_STRIDE + local_rank,
         mask=k < COUNT,
         other=0,
     ).to(tl.int32)
