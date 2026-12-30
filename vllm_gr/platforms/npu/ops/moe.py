@@ -12,8 +12,6 @@ from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
 )
 
-from ..soc import ASCEND_950_SOC
-
 
 def _pack_mxfp8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     import torch_npu
@@ -93,15 +91,12 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         options = (config.additional_config or {}).get("ascend_gr", {}) if config else {}
         if options.get("enable_moe_mxfp8"):
             if (
-                torch.npu.get_soc_version() != ASCEND_950_SOC
-                or layer.w13_weight.dtype != torch.bfloat16
+                layer.w13_weight.dtype != torch.bfloat16
                 or layer.w2_weight.dtype != torch.bfloat16
                 or layer.w13_weight.shape[2] % 64
                 or layer.w2_weight.shape[2] % 64
             ):
-                raise ValueError(
-                    "Ascend MXFP8 MoE requires Ascend 950 and BF16 expert weights aligned to 64"
-                )
+                raise ValueError("Ascend MXFP8 MoE requires BF16 expert weights aligned to 64")
             layer.w13_weight.data, gate_scale = _pack_mxfp8(layer.w13_weight.data)
             layer.w2_weight.data, down_scale = _pack_mxfp8(layer.w2_weight.data)
             layer.register_buffer("_mxfp8_gate_scale", gate_scale, persistent=False)

@@ -287,7 +287,13 @@ def test_real_npu_expert_method_matches_independent_cpu_reference(
 
 @pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.npu_test  # type: ignore[misc]
-def test_ascend_mxfp8_experts_match_bf16_with_empty_groups(moe_module: Any) -> None:
+def test_ascend_mxfp8_experts_match_bf16_with_empty_groups(
+    moe_module: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
+        UnquantizedMoeBackend,
+    )
+
     from vllm_gr.platforms.npu.soc import ASCEND_950_SOC
 
     pytest.importorskip("torch_npu")
@@ -301,13 +307,25 @@ def test_ascend_mxfp8_experts_match_bf16_with_empty_groups(moe_module: Any) -> N
     x, w13, w2, logits = _cpu_inputs(7, torch.bfloat16)
     layer = _layer(moe_module, w13.to(device), w2.to(device), True, 1.0)
     method = _method(moe_module)
+    method.unquantized_backend = UnquantizedMoeBackend.OOT
+    method.moe_kernel = None
+    config = SimpleNamespace(additional_config={"ascend_gr": {"enable_moe_mxfp8": True}})
+    monkeypatch.setattr(moe_module, "get_current_vllm_config_or_none", lambda: config)
+    quantized = torch.nn.Module()
+    for name, value in vars(layer).items():
+        setattr(quantized, name, value)
+    quantized.w13_weight = torch.nn.Parameter(w13.to(device), requires_grad=False)
+    quantized.w2_weight = torch.nn.Parameter(w2.to(device), requires_grad=False)
     with torch.inference_mode():
         hidden = x.to(device)
         router_logits = logits.to(device)
         expected = method.apply_monolithic(layer, hidden, router_logits)
-        layer.w13_weight, layer._mxfp8_gate_scale = moe_module._pack_mxfp8(w13.to(device))
-        layer.w2_weight, layer._mxfp8_down_scale = moe_module._pack_mxfp8(w2.to(device))
-        actual = method.apply_monolithic(layer, hidden, router_logits)
+        method.process_weights_after_loading(quantized)
+        actual = method.apply_monolithic(quantized, hidden, router_logits)
+    assert quantized.w13_weight.dtype == quantized.w2_weight.dtype == torch.float8_e4m3fn
+    buffers = dict(quantized.named_buffers())
+    assert buffers["_mxfp8_gate_scale"].device == device
+    assert buffers["_mxfp8_down_scale"].device == device
     assert actual.shape == expected.shape and actual.dtype == torch.bfloat16
     relative_error = (actual.float() - expected.float()).norm() / expected.float().norm()
     assert relative_error.item() < 0.15

@@ -96,6 +96,8 @@ class AscendModelRunner:
         return self.vllm_config.model_config
 
     def _validate_model(self) -> None:
+        from .soc import ASCEND_950_SOC
+
         config = self.vllm_config.model_config
         if (
             config.hf_config.model_type not in ("qwen3", "qwen3_moe")
@@ -106,6 +108,9 @@ class AscendModelRunner:
             )
         if config.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("Ascend V2 requires an FP16 or BF16 model")
+        options = (self.vllm_config.additional_config or {}).get("ascend_gr", {})
+        if options.get("enable_moe_mxfp8") and torch.npu.get_soc_version() != ASCEND_950_SOC:
+            raise ValueError("Ascend MXFP8 MoE requires Ascend 950")
 
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         from vllm.config import CompilationMode
