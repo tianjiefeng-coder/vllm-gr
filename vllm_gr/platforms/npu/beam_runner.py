@@ -50,6 +50,7 @@ from .ops.xllm_beam import (
     select_xllm_beams,
     supports_xllm_beam,
 )
+from .user_kv import AscendUserKVPrefill
 
 if TYPE_CHECKING:
     from vllm_gr.constraints.versioned_table import VersionedConstraintTable
@@ -445,7 +446,7 @@ class AscendBeamExecution:
                         )
                 else:
                     self._prepare_session_inputs(metadata, view)
-                cached_tokens = metadata.user_kv_cached_tokens
+                plan = metadata.user_kv_plan
                 result = self.runner.execute_step(
                     frame,
                     decode_token_ids={},
@@ -455,9 +456,7 @@ class AscendBeamExecution:
                         self._prepare_prefix_table if metadata.beam_params.max_tokens > 1 else None
                     ),
                     user_kv_prefill=(
-                        (cached_tokens, metadata.num_prompt_tokens)
-                        if cached_tokens is not None
-                        else None
+                        AscendUserKVPrefill(plan, metadata.num_prompt_tokens) if plan else None
                     ),
                     prepare_handoff_inputs=prepare_handoff_inputs,
                 )
@@ -694,7 +693,7 @@ class AscendBeamExecution:
             tuple(range(batch * width)),
             attn,
             logits_projection=self._projection(metadata.stage_index),
-            require_full_decode=metadata.user_kv_managed,
+            require_full_decode=metadata.user_kv_plan is not None,
         )
         runner.requests = states
         return logits, use_xllm

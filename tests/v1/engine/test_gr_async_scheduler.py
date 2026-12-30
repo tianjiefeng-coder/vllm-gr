@@ -89,7 +89,6 @@ from vllm_gr.v1.engine.core_client import (
 from vllm_gr.v1.engine.core_client import (
     sync_mp_submit_gr_session,
 )
-from vllm_gr.v1.engine.wire import register_engine_core_request_types
 
 
 class _RequestStub:
@@ -1101,7 +1100,6 @@ def test_mp_submit_without_beam_never_sends_or_starts_tasks() -> None:
 
 
 def test_sync_mp_submit_defaults_the_missing_client_index() -> None:
-    register_engine_core_request_types()
     request = make_batch_request()
     sent = []
     client = SimpleNamespace(
@@ -1159,7 +1157,6 @@ def test_empty_batch_rejected_before_registration() -> None:
 
 
 def test_async_dp_submit_starts_stats_task_before_first_request() -> None:
-    register_engine_core_request_types()
     request = _ranked_batch(0, 0)
     events: list[tuple[Any, ...]] = []
 
@@ -1601,7 +1598,7 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
     if failure_message is None:
         assert failed.num_scheduled_tokens == {owner.session_id: 4}
         stage = getattr(failed, GR_STAGE_OUTPUT_ATTR)[owner.session_id]
-        assert stage.user_kv_managed and stage.user_kv_cached_tokens == 0
+        assert stage.user_kv_plan is not None and stage.user_kv_plan.cached_tokens == 0
         receipt = GRWorkerResult(
             session_id=owner.session_id,
             dispatch_id=stage.dispatch_id,
