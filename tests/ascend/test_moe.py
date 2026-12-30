@@ -283,3 +283,31 @@ def test_real_npu_expert_method_matches_independent_cpu_reference(
     assert actual.device.type == "npu" and actual.shape == x.shape and actual.dtype == dtype
     expected = _expert_reference(x, w13, w2, logits, renormalize=renormalize, scaling=scaling)
     _assert_expert_accuracy(actual, expected)
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+def test_ascend_mxfp8_experts_match_bf16_with_empty_groups(moe_module: Any) -> None:
+    from vllm_gr.platforms.npu.soc import ASCEND_950_SOC
+
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("requires an Ascend NPU")
+    device = torch.device("npu:0")
+    torch.npu.set_device(device)
+    if torch.npu.get_soc_version() != ASCEND_950_SOC:
+        pytest.skip("requires Ascend 950 MXFP8 operators")
+
+    x, w13, w2, logits = _cpu_inputs(7, torch.bfloat16)
+    layer = _layer(moe_module, w13.to(device), w2.to(device), True, 1.0)
+    method = _method(moe_module)
+    with torch.inference_mode():
+        hidden = x.to(device)
+        router_logits = logits.to(device)
+        expected = method.apply_monolithic(layer, hidden, router_logits)
+        layer.w13_weight, layer._mxfp8_gate_scale = moe_module._pack_mxfp8(w13.to(device))
+        layer.w2_weight, layer._mxfp8_down_scale = moe_module._pack_mxfp8(w2.to(device))
+        actual = method.apply_monolithic(layer, hidden, router_logits)
+    assert actual.shape == expected.shape and actual.dtype == torch.bfloat16
+    relative_error = (actual.float() - expected.float()).norm() / expected.float().norm()
+    assert relative_error.item() < 0.15

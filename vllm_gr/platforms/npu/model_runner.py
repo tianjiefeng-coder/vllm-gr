@@ -306,6 +306,10 @@ class AscendModelRunner:
         """Reload drained model weights and all derived stage projections."""
         from vllm.model_executor.model_loader.reload.inplace import reload_weights
 
+        options = (self.vllm_config.additional_config or {}).get("ascend_gr", {})
+        if options.get("enable_moe_mxfp8"):
+            raise NotImplementedError("Ascend MXFP8 MoE weight reload requires a fresh engine")
+
         if not self._weights_valid:
             raise RuntimeError("Model weights are invalid; a complete model load is required")
         if self.beam_execution is not None:
